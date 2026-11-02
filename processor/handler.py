@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from time import monotonic
 from typing import Any, Dict, Optional
 
 from espn_api.basketball import League
@@ -10,6 +11,7 @@ from .db import DBWriter
 from .espn_auth import league_credentials
 from .injuries import load_return_estimates
 from .processor import Processor
+from cat5.matchup import MAX_RANDOM_TRIALS
 
 IN_PROGRESS = 'IN_PROGRESS'
 SUCCESS = 'SUCCESS'
@@ -42,6 +44,9 @@ def lambda_handler(event: Dict[str, Any], _) -> Dict[str, Any]:
 
 
 def handler(event: Dict[str, Any], _) -> Dict[str, Any]:
+    deadline = monotonic() + 120
+    if callable(getattr(_, 'get_remaining_time_in_millis', None)):
+        deadline = min(deadline, monotonic() + max(0, _.get_remaining_time_in_millis() / 1000 - 20))
     resp = LambdaRespose(IN_PROGRESS)
     db = DBWriter()
 
@@ -76,8 +81,9 @@ def handler(event: Dict[str, Any], _) -> Dict[str, Any]:
     print('--> running cat5 processor')
     load_return_estimates(league)
     processor = Processor(league, box_scores)
-    if lambda_payload.iter:
-        processor.n_iter = lambda_payload.iter
+    processor.deadline = deadline
+    if lambda_payload.iter is not None:
+        processor.n_iter = max(0, min(lambda_payload.iter, MAX_RANDOM_TRIALS))
     cat5_instance = processor.build()
     cat5_instance_dict = asdict(cat5_instance)
 

@@ -1,11 +1,13 @@
 from dataclasses import fields, is_dataclass
 from datetime import datetime
+from time import monotonic
 from typing import Any, Dict, List
 
 from espn_api.basketball import League, Team
 from espn_api.basketball.box_score import H2HCategoryBoxScore as BoxScore
 
 from cat5 import EmptyStart, Matchup, MatchupPeriod
+from cat5.matchup import DEFAULT_RANDOM_TRIALS
 
 from . import struct
 
@@ -16,7 +18,8 @@ class Processor:
         self.box_scores = box_scores
         self.matchup_period = MatchupPeriod(league)
         self.now = datetime.now()
-        self.n_iter = 2000
+        self.n_iter = DEFAULT_RANDOM_TRIALS
+        self.deadline = monotonic() + 120
 
     def build(self) -> struct.Cat5Instance:
         matchups = self.get_matchups()
@@ -37,6 +40,15 @@ class Processor:
 
     def get_matchups(self) -> List[struct.Matchup]:
         matchups: List[struct.Matchup] = []
+        remaining_optimizations = 2 * sum(bool(box.away_team) for box in self.box_scores)
+
+        def optimization_deadline():
+            nonlocal remaining_optimizations
+            now = monotonic()
+            seconds = max(0, self.deadline - now) / max(1, remaining_optimizations)
+            remaining_optimizations -= 1
+            return now + min(10, seconds)
+
         for box in self.box_scores:
             if not box.away_team:
                 print(f'{box.home_team} has a BYE')
@@ -59,7 +71,8 @@ class Processor:
 
             matchup.home_lineup.set_probable()
             matchup.away_lineup.set_probable()
-            home_player_values = matchup.optimize_home_lineup(self.n_iter)
+            home_player_values = matchup.optimize_home_lineup(
+                self.n_iter, deadline=optimization_deadline())
             model = matchup.get_model()
             home_opt_forecast = struct.Forecast(
                 win=model.predict_win(),
@@ -71,7 +84,8 @@ class Processor:
 
             matchup.home_lineup.set_probable()
             matchup.away_lineup.set_probable()
-            away_player_values = matchup.optimize_away_lineup(self.n_iter)
+            away_player_values = matchup.optimize_away_lineup(
+                self.n_iter, deadline=optimization_deadline())
             model = matchup.get_model()
             away_opt_forecast = struct.Forecast(
                 win=model.predict_win(),

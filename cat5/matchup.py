@@ -1,6 +1,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
+from time import monotonic
 from typing import Any, Dict, List, NamedTuple
 
 import numpy as np
@@ -10,6 +11,15 @@ from espn_api.basketball.box_score import H2HCategoryBoxScore as BoxScore
 from .model import Model
 from .period import MatchupPeriod
 from .start import PlayerStart
+
+DEFAULT_RANDOM_TRIALS = 500
+MAX_RANDOM_TRIALS = 2000
+MAX_LINEUP_EVALUATIONS = 5000
+MAX_SEARCH_EVALUATIONS = 3000
+
+
+class OptimizationBudgetExceeded(Exception):
+    pass
 
 
 class Matchup:
@@ -42,13 +52,14 @@ class Matchup:
     def get_model(self) -> Model:
         return Model(self.box, self.home_lineup.lineup, self.away_lineup.lineup)
 
-    def optimize_home_lineup(self, n=1000) -> List[PlayerValue]:
-        return self._optimize_lineup(use_home=True, n=n)
+    def optimize_home_lineup(self, n=DEFAULT_RANDOM_TRIALS, **limits) -> List[PlayerValue]:
+        return self._optimize_lineup(use_home=True, n=n, **limits)
 
-    def optimize_away_lineup(self, n=1000) -> List[PlayerValue]:
-        return self._optimize_lineup(use_home=False, n=n)
+    def optimize_away_lineup(self, n=DEFAULT_RANDOM_TRIALS, **limits) -> List[PlayerValue]:
+        return self._optimize_lineup(use_home=False, n=n, **limits)
 
-    def _optimize_lineup(self, use_home: bool, n: int) -> List[PlayerValue]:
+    def _optimize_lineup(self, use_home: bool, n: int, *, deadline=None,
+                         max_evaluations=MAX_LINEUP_EVALUATIONS) -> List[PlayerValue]:
         """Search start counts, then measure paired single-start alternatives.
 
         The opponent stays fixed. Values are signed win-probability changes,
@@ -58,10 +69,23 @@ class Matchup:
         candidates = [es.player_start for es in lineup.eligible_starts]
         scores: Dict[frozenset, float] = {}
         by_count: Dict[int, float] = {}
+        started = monotonic()
+        search_deadline = (started + max(0, deadline - started) * .6
+                           if deadline is not None else None)
+        search_phase = True
+        limited = False
 
         def score(starts):
             key = frozenset(starts)
+            # Always score the baseline, even when a prior team used the budget.
+            if scores:
+                active_deadline = search_deadline if search_phase else deadline
+                if active_deadline is not None and monotonic() >= active_deadline:
+                    raise OptimizationBudgetExceeded
             if key not in scores:
+                cap = min(max_evaluations, MAX_SEARCH_EVALUATIONS) if search_phase else max_evaluations
+                if scores and len(scores) >= cap:
+                    raise OptimizationBudgetExceeded
                 lineup.lineup = list(starts)
                 result = self.get_model().predict_outcome()
                 scores[key] = result.home if use_home else result.away
@@ -81,15 +105,9 @@ class Matchup:
                                         and len(starts) < len(best)):
                 best, best_p = list(starts), value
 
-        consider([])
         # Search every feasible count, including multiple unused slots.
         ranked = sorted(lineup.eligible_starts,
                         key=lambda es: es.probable_weight, reverse=True)
-        for count in range(1, min(lineup.remaining_gp, len(candidates)) + 1):
-            consider([es.player_start for es in ranked[:count]])
-        for _ in range(n):
-            lineup.set_randomly(min_w=10, max_w=95)
-            consider(lineup.lineup)
 
         # Polish the sampled solution with add/remove/swap neighbors. Bounded
         # passes keep processor cost predictable; this is not an exhaustive solve.
@@ -101,27 +119,49 @@ class Matchup:
             return added + [[s for s in chosen if s is not removed] + [start]
                             for removed in chosen]
 
-        for _ in range(2):
-            before = frozenset(best)
-            for start in candidates:
-                for option in alternatives(start, best):
-                    consider(option)
-            if frozenset(best) == before:
-                break
+        try:
+            consider([])
+            for count in range(1, min(lineup.remaining_gp, len(candidates)) + 1):
+                consider([es.player_start for es in ranked[:count]])
+            for _ in range(max(0, min(n, MAX_RANDOM_TRIALS))):
+                lineup.set_randomly(min_w=10, max_w=95)
+                consider(lineup.lineup)
+            for _ in range(2):
+                before = frozenset(best)
+                for start in candidates:
+                    for option in alternatives(start, best):
+                        consider(option)
+                if frozenset(best) == before:
+                    break
+        except OptimizationBudgetExceeded:
+            limited = True
+        search_phase = False
 
         # Freeze the context so every reported comparison uses the same lineup.
         chosen, chosen_p = list(best), best_p
         grouped = defaultdict(list)
-        for start in candidates:
-            options = alternatives(start, chosen)
-            alternative_p = max((score(option) for option in options), default=chosen_p)
-            impact = (chosen_p - alternative_p if start in chosen
-                      else alternative_p - chosen_p)
-            grouped[start.player.playerId].append({
-                'date': start.game_datetime.isoformat(),
-                'selected': start in chosen,
-                'impact': impact,
-            })
+        try:
+            for start in candidates:
+                options = alternatives(start, chosen)
+                alternative_p = max((score(option) for option in options), default=chosen_p)
+                impact = (chosen_p - alternative_p if start in chosen
+                          else alternative_p - chosen_p)
+                grouped[start.player.playerId].append({
+                    'date': start.game_datetime.isoformat(),
+                    'selected': start in chosen,
+                    'impact': impact,
+                })
+        except OptimizationBudgetExceeded:
+            # Never publish partial impact comparisons as confident Start/Sit advice.
+            lineup.lineup = chosen
+            lineup.optimization = {
+                'guidanceUnavailableReason': 'Calculation budget reached',
+                'searchLimited': True,
+                'evaluations': len(scores),
+                'durationSeconds': monotonic() - started,
+            }
+            print(f'--> optimization {lineup.team.team_id}: {lineup.optimization}')
+            return []
 
         values = []
         for player in lineup.team.roster:
@@ -147,6 +187,9 @@ class Matchup:
                 scheduled, eligible, selected, decision, starts))
         lineup.lineup = chosen
         lineup.optimization = {
+            'searchLimited': limited,
+            'evaluations': len(scores),
+            'durationSeconds': monotonic() - started,
             'remaining': lineup.remaining_gp,
             'recommended': len(chosen),
             'unused': max(0, lineup.remaining_gp - len(chosen)),
@@ -154,6 +197,8 @@ class Matchup:
             'winByStarts': [{'starts': count, 'win': value}
                             for count, value in sorted(by_count.items())],
         }
+        print(f'--> optimization {lineup.team.team_id}: '
+              f'{len(scores)} evaluations in {monotonic() - started:.2f}s; limited={limited}')
         return sorted(values, key=lambda v: (v.value, v.player.percent_owned), reverse=True)
 
 

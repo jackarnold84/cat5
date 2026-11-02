@@ -1,7 +1,7 @@
 import unittest
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -139,3 +139,36 @@ class TestLineupDecisions(unittest.TestCase):
         player.injured = False
         player.injuryStatus = 'ACTIVE'
         self.assertTrue(start_is_available(player, today, today))
+
+    def test_evaluation_cap_preserves_forecast_and_withholds_partial_guidance(self):
+        matchup, lineup = self.matchup([.1, -.05, -.1])
+        values = matchup.optimize_home_lineup(n=100, max_evaluations=1)
+        self.assertEqual(values, [])
+        self.assertEqual(lineup.optimization['evaluations'], 1)
+        self.assertNotIn('winByStarts', lineup.optimization)
+        self.assertEqual(len(lineup.lineup), 3)
+        self.assertEqual(matchup.get_model.call_count, 1)
+
+    @patch('cat5.matchup.monotonic', return_value=10)
+    def test_expired_deadline_still_keeps_baseline(self, _clock):
+        matchup, lineup = self.matchup([.1, -.05, -.1])
+        baseline = list(lineup.lineup)
+        self.assertEqual(matchup.optimize_home_lineup(n=100, deadline=9), [])
+        self.assertEqual(lineup.lineup, baseline)
+        self.assertEqual(matchup.get_model.call_count, 1)
+
+    @patch('cat5.matchup.MAX_RANDOM_TRIALS', 3)
+    def test_sampling_override_is_clamped(self):
+        matchup, lineup = self.matchup([.1, -.05])
+        original = lineup.set_randomly
+        lineup.set_randomly = Mock(side_effect=original)
+        matchup.optimize_home_lineup(n=1000000)
+        self.assertEqual(lineup.set_randomly.call_count, 3)
+
+    def test_search_cap_reserves_evaluations_for_complete_impacts(self):
+        matchup, lineup = self.matchup([.1, -.05, -.1])
+        with patch('cat5.matchup.MAX_SEARCH_EVALUATIONS', 1):
+            values = matchup.optimize_home_lineup(n=100)
+        self.assertTrue(lineup.optimization['searchLimited'])
+        self.assertEqual(len(values), 3)
+        self.assertEqual(sum(v.eligible for v in values), 3)

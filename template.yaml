@@ -14,8 +14,9 @@ Resources:
       Runtime: python3.13
       CodeUri: .sam-source/processor
       Handler: processor.handler.lambda_handler
-      MemorySize: 1280
-      Timeout: 90
+      # Full-week lineup searches need more CPU and time than settled matchups.
+      MemorySize: 3072
+      Timeout: 150
       Architectures:
         - arm64
       Environment:

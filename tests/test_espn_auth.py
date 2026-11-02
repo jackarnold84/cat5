@@ -1,5 +1,6 @@
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from espn_api.requests.espn_requests import ESPNAccessDenied
@@ -9,6 +10,22 @@ from processor.handler import handler
 
 
 class TestEspnAuth(unittest.TestCase):
+    @patch('processor.handler.monotonic', return_value=100)
+    @patch('processor.handler.asdict', return_value={})
+    @patch('processor.handler.Processor')
+    @patch('processor.handler.load_return_estimates')
+    @patch('processor.handler.DBWriter')
+    @patch('processor.handler.league_credentials', return_value={})
+    @patch('processor.handler.League')
+    def test_sampling_limits_and_lambda_save_reserve(self, _league, _credentials,
+                                                    _db, _injuries, processor,
+                                                    _asdict, _clock):
+        context = SimpleNamespace(get_remaining_time_in_millis=lambda: 30000)
+        for trials, expected in [(0, 0), (-1, 0), (999999, 2000)]:
+            handler({'tag': 'test', 'leagueId': '1', 'year': 2027, 'iter': trials}, context)
+            self.assertEqual(processor.return_value.n_iter, expected)
+            self.assertEqual(processor.return_value.deadline, 110)
+
     @patch.dict(os.environ, {'ESPN_AUTH_PARAMETER': '/cat5/espn-auth'})
     @patch('processor.espn_auth.boto3.client')
     def test_secure_parameter_passes_cookies_to_league(self, client):

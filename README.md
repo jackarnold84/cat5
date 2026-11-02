@@ -94,6 +94,27 @@ at each start count. The UI distinguishes game shortages from deliberately
 unused capacity and compares using no games, some games, or all available slots.
 These comparisons are search estimates, not proven global optima.
 
+### Calculation limits
+
+Production uses 500 random lineup trials per team. Event `iter` overrides are
+clamped to 0–2000. Each team can evaluate at most 5000 unique lineups, with at
+most 3000 used by the search; repeated lineups reuse cached scores.
+
+The processor shares a 120-second budget across all teams, including time spent
+fetching ESPN data. Each team's optimization receives at most 10 seconds and a
+fair share of the remaining budget. Search uses at most 60% of that allocation,
+leaving time for complete player-impact comparisons. Lambda's remaining time
+also limits this budget to reserve at least 20 seconds for final work and saving.
+The hard Lambda timeout remains 150 seconds.
+
+If search reaches a limit, forecasts use the best lineup found, including the
+original probable lineup as a baseline. If player-impact comparisons cannot
+finish within the total evaluation/time limit, that team's guidance is withheld
+rather than publishing partial Start/Sit advice. Forecasts still refresh.
+Lineup metadata and CloudWatch logs report evaluation counts, duration, and
+whether a limit was reached. These are cooperative calculation limits; the
+150-second Lambda timeout remains the hard stop for stalled external requests.
+
 ### Injury returns
 
 The pinned fantasy ESPN client exposes `injured` and `injuryStatus`; a checked
@@ -174,6 +195,12 @@ account credentials. They never belong in Git, a Lambda event, or the browser
 site. If ESPN invalidates the session, update this parameter with fresh values.
 
 The `ScheduleDemon` EventBridge rule runs the processor daily at 12:00 UTC.
+The processor has 3072 MB of memory (and its associated CPU allocation) and a
+150-second timeout to accommodate full-week lineup optimization. Its previous
+90-second limit was insufficient at the start of a matchup week. When diagnosing
+stale forecasts, check `/aws/lambda/Cat5ProcessorZip` in CloudWatch for a successful
+`prod db write: demon` and the invocation's duration; the schedule can run
+successfully while the processor itself times out before saving.
 To refresh the cookies, run `make set-espn-auth` again; no redeploy is needed.
 The [2027 event](processor/events/season.json) can also be invoked manually.
 The UI checks the forecast's season before displaying it.
