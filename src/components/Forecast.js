@@ -36,6 +36,85 @@ const formatManager = (team) => {
   return parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1].charAt(0)}` : parts[0];
 };
 
+const overallOdds = ({ win, tie }) => ({
+  home: win,
+  tie,
+  away: Math.max(0, Math.min(1, 1 - win - (tie ?? 0))),
+});
+
+const MatchupOverview = ({ matchups, teams, selectedMatchup, onSelect }) => (
+  <section className="matchup-overview" aria-labelledby="matchup-overview-title">
+    <h3 id="matchup-overview-title">League matchups</h3>
+    <div className="matchup-options">
+      {matchups.map((matchup, index) => {
+        const odds = overallOdds(matchup.forecasts.default);
+        const awayManager = formatManager(teams[matchup.awayTeam]);
+        const homeManager = formatManager(teams[matchup.homeTeam]);
+        const awayWin = formatP(odds.away);
+        const homeWin = formatP(odds.home);
+        const tie = typeof odds.tie === 'number' ? formatP(odds.tie) : null;
+        return (
+          <button
+            key={`${matchup.awayTeam}-${matchup.homeTeam}`}
+            type="button"
+            className="matchup-option"
+            aria-pressed={index === selectedMatchup}
+            aria-label={`${awayManager} ${awayWin} win, ${tie ? `Tie ${tie}, ` : ''}${homeManager} ${homeWin} win`}
+            onClick={() => onSelect(index)}
+          >
+            <span className="matchup-option-team">
+              <span>{awayManager}</span>
+              <strong>{awayWin}</strong>
+            </span>
+            <span className="matchup-option-tie">
+              {tie ? <>Tie<br />{tie}</> : 'vs'}
+            </span>
+            <span className="matchup-option-team">
+              <span>{homeManager}</span>
+              <strong>{homeWin}</strong>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  </section>
+);
+
+const PlayerCard = ({ value, player, remaining }) => {
+  const conditional = player.injured && player.estimatedReturn;
+  return <article className="player-card">
+    <div className="player-card-heading">
+      <div className="player-identity">
+        <IdentityImage
+          src={/^[1-9]\d*$/.test(value.player) ? `https://a.espncdn.com/combiner/i?img=/i/headshots/nba/players/full/${value.player}.png&w=96` : null}
+          name={player.name}
+          lazy
+        />
+        <div><strong>{player.name}</strong><div className="player-pro-team">{player.pos} · {player.proTeam}</div></div>
+      </div>
+      <span className={`decision decision-${value.decision.toLowerCase().replaceAll(' ', '-')}`}>{value.decision}</span>
+    </div>
+    <div className="player-metrics">
+      <span><strong>{value.recommended}/{value.eligible}</strong> starts recommended</span>
+      <span>{value.eligible > 0 && remaining > 0 ? <><strong>{formatImpact(value.value)}</strong> / game</> : '—'}</span>
+    </div>
+    <p className="player-availability">{value.scheduled} scheduled · {value.eligible} eligible · {value.eligible - value.recommended} bench
+      {value.scheduled > value.eligible && ` · ${value.scheduled - value.eligible} excluded`}
+    </p>
+    {(player.injured || player.injuryStatus === 'SUSPENSION') && <p className="injury-note">
+      {player.injuryStatus || 'Injured'}{conditional ? ` · Est. return ${player.estimatedReturn} (conditional)` : ''}
+      {player.injuryNote && ` ${player.injuryNote}`}
+    </p>}
+    {value.starts.length > 0 && <details>
+      <summary>Game decisions & impact</summary>
+      <ul className="game-decisions">{value.starts.map((start, index) => <li key={`${start.date}-${index}`}>
+        <span>{gameDate(start.date)}</span>
+        <span>{start.selected ? 'Start' : 'Bench'} · {remaining > 0 ? formatImpact(start.impact) : 'cap reached'}</span>
+      </li>)}</ul>
+    </details>}
+  </article>;
+};
+
 const Forecast = ({ cat5Data }) => {
   // selectors
   const [selectedMatchup, setSelectedMatchup] = React.useState(0);
@@ -78,6 +157,14 @@ const Forecast = ({ cat5Data }) => {
   const hasGuidance = Boolean(lineup?.winByStarts);
   const forcedUnused = hasGuidance ? Math.max(0, lineup.remaining - lineup.available) : 0;
   const strategicUnused = hasGuidance ? Math.max(0, lineup.unused - forcedUnused) : 0;
+  const startablePlayers = [];
+  const otherPlayers = [];
+  if (hasGuidance) {
+    for (const value of playerValue) {
+      const group = lineup.remaining > 0 && value.eligible > 0 ? startablePlayers : otherPlayers;
+      group.push(<PlayerCard key={value.player} value={value} player={players[value.player]} remaining={lineup.remaining} />);
+    }
+  }
 
   // cat table setup
   const catTableColumns = [
@@ -141,9 +228,7 @@ const Forecast = ({ cat5Data }) => {
   catTableDataSource.push({
     key: 'OVR',
     cat: 'OVR',
-    home: forecast.win,
-    tie: forecast.tie,
-    away: Math.max(0, Math.min(1, 1 - forecast.win - (forecast.tie ?? 0))),
+    ...overallOdds(forecast),
   })
   catTableDataSource.push({
     key: 'GP',
@@ -159,18 +244,12 @@ const Forecast = ({ cat5Data }) => {
         <div className="forecast-explanation">Updated {timeSince(cat5Data.updateTimestamp)} ago</div>
       </Container>
       <Container width={568} centered>
-        <select
-          aria-label="Select matchup"
-          value={selectedMatchup}
-          onChange={event => handleMatchupChange(Number(event.target.value))}
-          className="forecast-select matchup-select"
-        >
-          {cat5Data.matchups.map((m, index) => (
-            <option key={index} value={index}>
-              {`${formatManager(teams[m.awayTeam])} \u21D4 ${formatManager(teams[m.homeTeam])}`}
-            </option>
-          ))}
-        </select>
+        <MatchupOverview
+          matchups={cat5Data.matchups}
+          teams={teams}
+          selectedMatchup={selectedMatchup}
+          onSelect={handleMatchupChange}
+        />
         <div className="matchup-heading">
           {[matchup.awayTeam, matchup.homeTeam].map((id, index) => <React.Fragment key={id}>
             {index === 1 && <span className="matchup-versus">vs</span>}
@@ -234,41 +313,11 @@ const Forecast = ({ cat5Data }) => {
               </details>
             </div>
           </> : <p className="forecast-explanation">Refresh forecasts for start / sit guidance.</p>}
-          {hasGuidance && playerValue.map(value => {
-            const player = players[value.player];
-            const conditional = player.injured && player.estimatedReturn;
-            return <article className="player-card" key={value.player}>
-              <div className="player-card-heading">
-                <div className="player-identity">
-                  <IdentityImage
-                    src={/^[1-9]\d*$/.test(value.player) ? `https://a.espncdn.com/combiner/i?img=/i/headshots/nba/players/full/${value.player}.png&w=96` : null}
-                    name={player.name}
-                    lazy
-                  />
-                  <div><strong>{player.name}</strong><div className="player-pro-team">{player.pos} · {player.proTeam}</div></div>
-                </div>
-                <span className={`decision decision-${value.decision.toLowerCase().replaceAll(' ', '-')}`}>{value.decision}</span>
-              </div>
-              <div className="player-metrics">
-                <span><strong>{value.recommended}/{value.eligible}</strong> starts recommended</span>
-                <span>{value.eligible > 0 && lineup.remaining > 0 ? <><strong>{formatImpact(value.value)}</strong> / game</> : '—'}</span>
-              </div>
-              <p className="player-availability">{value.scheduled} scheduled · {value.eligible} eligible · {value.eligible - value.recommended} bench
-                {value.scheduled > value.eligible && ` · ${value.scheduled - value.eligible} excluded`}
-              </p>
-              {(player.injured || player.injuryStatus === 'SUSPENSION') && <p className="injury-note">
-                {player.injuryStatus || 'Injured'}{conditional ? ` · Est. return ${player.estimatedReturn} (conditional)` : ''}
-                {player.injuryNote && ` ${player.injuryNote}`}
-              </p>}
-              {value.starts.length > 0 && <details>
-                <summary>Game decisions & impact</summary>
-                <ul className="game-decisions">{value.starts.map((start, index) => <li key={`${start.date}-${index}`}>
-                  <span>{gameDate(start.date)}</span>
-                  <span>{start.selected ? 'Start' : 'Bench'} · {lineup.remaining > 0 ? formatImpact(start.impact) : 'cap reached'}</span>
-                </li>)}</ul>
-              </details>}
-            </article>;
-          })}
+          {startablePlayers}
+          {otherPlayers.length > 0 && <section className="nonstartable-players" aria-labelledby="nonstartable-title">
+            <h4 id="nonstartable-title">No startable games</h4>
+            {otherPlayers}
+          </section>}
         </section>
       </Container>
     </>
